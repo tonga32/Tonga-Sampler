@@ -1059,8 +1059,17 @@ void TongaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         const double dur = sampleLengthSec.load();
         auto& av = voices[(size_t) numPads];
 
+        // Una sola linea de play: si se toca un pad mientras suena el play general, el pad toma la posta
+        // (el play general se corta y la linea sigue al pad). Y al reves: el play general corta a los pads.
+        if (started != 0 && av.active && ! av.releasing && auditionNow != 1)
+            releaseVoice (av, 0.01);
+
         if (auditionNow == 1)
         {
+            for (int i = 0; i < numPads; ++i)
+                if (voices[(size_t) i].active && ! (started & (1u << i)))
+                    releaseVoice (voices[(size_t) i], 0.01);
+
             // Arranca desde donde quedo la linea; si estaba al final, desde el principio
             double c = playheadSec.load();
             if (c >= dur - 0.05)
@@ -1123,7 +1132,7 @@ void TongaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
 
     // Una sola linea de play: la sigue el play general o, si no suena, el ultimo pad.
     // Al parar queda donde estaba.
-    if (av.active)
+    if (av.active && ! av.releasing)
         playheadSec.store (juce::jlimit (0.0, durNow, av.anchor / fileSampleRate));
     else if (padPlaying)
         playheadSec.store (juce::jlimit (0.0, durNow, voices[(size_t) lp].anchor / fileSampleRate));

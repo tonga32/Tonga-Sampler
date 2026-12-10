@@ -389,17 +389,15 @@ void WaveView::mouseDrag (const juce::MouseEvent& e)
 
 void WaveView::mouseUp (const juce::MouseEvent& e)
 {
-    drag = dragNone;
-}
-
-void WaveView::mouseDoubleClick (const juce::MouseEvent& e)
-{
-    // Doble click = mover la linea de play (si el play general suena, salta ahi)
-    if (drag == dragScroll && ! gridMode && proc.hasSample())
+    // Doble click = mover la linea de play (si el play general suena, salta ahi).
+    // Se resuelve aca porque JUCE avisa el doble click despues de soltar el boton.
+    if (e.getNumberOfClicks() >= 2 && drag == dragScroll && ! gridMode && proc.hasSample()
+        && e.getDistanceFromDragStart() < 4)
     {
         proc.seek (xToSec ((float) e.x));
         repaint();
     }
+    drag = dragNone;
 }
 
 void WaveView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
