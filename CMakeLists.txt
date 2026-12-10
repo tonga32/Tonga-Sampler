@@ -11,26 +11,46 @@ FetchContent_Declare(JUCE
     GIT_TAG 7.0.12
     GIT_SHALLOW ON)
 
-# ONNX Runtime (motor que corre el modelo de IA de los stems)
-FetchContent_Declare(onnxruntime
-    URL https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip)
+FetchContent_MakeAvailable(JUCE)
 
-FetchContent_MakeAvailable(JUCE onnxruntime)
+# --- ONNX Runtime con DirectML (corre el modelo en la placa de video; si no se puede, usa el procesador) ---
+# Los paquetes de NuGet son archivos zip: se bajan y se descomprimen aca.
+function(fetch_nupkg NAME VERSION OUT_DIR)
+    set(ZIP_FILE "${CMAKE_BINARY_DIR}/downloads/${NAME}.${VERSION}.zip")
+    set(DEST_DIR "${CMAKE_BINARY_DIR}/downloads/${NAME}.${VERSION}")
+    if(NOT EXISTS "${DEST_DIR}")
+        message(STATUS "Descargando ${NAME} ${VERSION}...")
+        file(DOWNLOAD "https://www.nuget.org/api/v2/package/${NAME}/${VERSION}" "${ZIP_FILE}"
+             STATUS DL_STATUS TLS_VERIFY ON)
+        list(GET DL_STATUS 0 DL_CODE)
+        if(NOT DL_CODE EQUAL 0)
+            message(FATAL_ERROR "No se pudo descargar ${NAME} ${VERSION}: ${DL_STATUS}")
+        endif()
+        file(ARCHIVE_EXTRACT INPUT "${ZIP_FILE}" DESTINATION "${DEST_DIR}")
+    endif()
+    set(${OUT_DIR} "${DEST_DIR}" PARENT_SCOPE)
+endfunction()
 
-# --- Encabezado y DLL de onnxruntime dentro de lo descargado ---
-file(GLOB_RECURSE ORT_HEADERS "${onnxruntime_SOURCE_DIR}/*onnxruntime_c_api.h")
+fetch_nupkg(Microsoft.ML.OnnxRuntime.DirectML 1.20.1 ORT_DIR)
+fetch_nupkg(Microsoft.AI.DirectML 1.15.4 DML_DIR)
+
+file(GLOB_RECURSE ORT_HEADERS "${ORT_DIR}/*onnxruntime_c_api.h")
 if(NOT ORT_HEADERS)
-    message(FATAL_ERROR "No se encontro onnxruntime_c_api.h en ${onnxruntime_SOURCE_DIR}")
+    message(FATAL_ERROR "No se encontro onnxruntime_c_api.h en ${ORT_DIR}")
 endif()
 list(GET ORT_HEADERS 0 ORT_HEADER_FIRST)
 get_filename_component(ORT_INCLUDE_DIR "${ORT_HEADER_FIRST}" DIRECTORY)
 
-file(GLOB_RECURSE ORT_DLLS "${onnxruntime_SOURCE_DIR}/*/onnxruntime.dll")
-if(NOT ORT_DLLS)
-    message(FATAL_ERROR "No se encontro onnxruntime.dll en ${onnxruntime_SOURCE_DIR}")
+set(ORT_LIB_DIR "${ORT_DIR}/runtimes/win-x64/native")
+set(ORT_DLL "${ORT_LIB_DIR}/onnxruntime.dll")
+if(NOT EXISTS "${ORT_DLL}")
+    message(FATAL_ERROR "No se encontro onnxruntime.dll en ${ORT_LIB_DIR}")
 endif()
-list(GET ORT_DLLS 0 ORT_DLL)
-get_filename_component(ORT_LIB_DIR "${ORT_DLL}" DIRECTORY)
+
+set(DML_DLL "${DML_DIR}/bin/x64-win/DirectML.dll")
+if(NOT EXISTS "${DML_DLL}")
+    message(FATAL_ERROR "No se encontro DirectML.dll en ${DML_DIR}/bin/x64-win")
+endif()
 
 # --- Modelo de separacion de stems (HT-Demucs en formato ONNX, ~166 MB) ---
 set(MODEL_URL "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx")
@@ -97,6 +117,10 @@ if(TARGET TongaSampler2_VST3)
     add_custom_command(TARGET TongaSampler2_VST3 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ORT_DLL}" "$<TARGET_FILE_DIR:TongaSampler2_VST3>/"
         COMMENT "Copiando onnxruntime.dll")
+
+    add_custom_command(TARGET TongaSampler2_VST3 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DML_DLL}" "$<TARGET_FILE_DIR:TongaSampler2_VST3>/"
+        COMMENT "Copiando DirectML.dll")
 
     if(EXISTS "${ORT_LIB_DIR}/onnxruntime_providers_shared.dll")
         add_custom_command(TARGET TongaSampler2_VST3 POST_BUILD
