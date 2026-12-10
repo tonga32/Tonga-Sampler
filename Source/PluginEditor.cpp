@@ -74,10 +74,8 @@ void WaveView::showPad (int pad)
     if (! s.valid)
         return;
 
-    const double len = s.end - s.start;
-    if (len * 1.2 > viewLen)
-        viewLen = len * 1.4;
-
+    // No se toca el zoom (antes, un pad nuevo que suena hasta el final alejaba toda la vista):
+    // solo se desplaza la vista si el inicio del pad no se ve.
     if (s.start < viewStart || s.start > viewStart + viewLen)
         viewStart = s.start - viewLen * 0.1;
 
@@ -266,8 +264,8 @@ void WaveView::paint (juce::Graphics& g)
         }
     }
 
-    // Cursor (donde se asigna un pad vacio y desde donde suena el play)
-    const double cur = proc.isAuditioning() ? proc.getAuditionPos() : proc.getCursor();
+    // Linea de play compartida (play general y pads): desde aca suena el play y se asigna un pad vacio
+    const double cur = proc.getPlayhead();
     const float xc = secToX (cur);
     if (xc >= -2.0f && xc <= (float) w + 2.0f)
     {
@@ -276,14 +274,6 @@ void WaveView::paint (juce::Graphics& g)
         juce::Path tri;
         tri.addTriangle (xc - 6.0f, (float) h, xc + 6.0f, (float) h, xc, (float) h - 9.0f);
         g.fillPath (tri);
-    }
-
-    // Cabezal del pad que esta sonando
-    const double pos = proc.lastPlayPosSec.load();
-    if (pos >= 0.0)
-    {
-        g.setColour (pink);
-        g.fillRect (secToX (pos) - 1.0f, 0.0f, 2.0f, (float) h);
     }
 }
 
@@ -399,13 +389,17 @@ void WaveView::mouseDrag (const juce::MouseEvent& e)
 
 void WaveView::mouseUp (const juce::MouseEvent& e)
 {
-    // Un click simple (sin arrastrar) pone el cursor
-    if (drag == dragScroll && ! gridMode && e.getDistanceFromDragStart() < 4 && proc.hasSample())
+    drag = dragNone;
+}
+
+void WaveView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    // Doble click = mover la linea de play (si el play general suena, salta ahi)
+    if (drag == dragScroll && ! gridMode && proc.hasSample())
     {
-        proc.setCursor (xToSec ((float) e.x));
+        proc.seek (xToSec ((float) e.x));
         repaint();
     }
-    drag = dragNone;
 }
 
 void WaveView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
@@ -470,8 +464,8 @@ void OverviewView::paint (juce::Graphics& g)
     g.setColour (yellow);
     g.drawRect (vx0, 0.5f, juce::jmax (2.0f, vx1 - vx0), (float) h - 1.0f, 1.0f);
 
-    // Cursor
-    const double cur = proc.isAuditioning() ? proc.getAuditionPos() : proc.getCursor();
+    // Linea de play
+    const double cur = proc.getPlayhead();
     g.setColour (juce::Colours::white);
     g.fillRect ((float) (cur / dur * (double) w) - 0.5f, 0.0f, 1.5f, (float) h);
 }
@@ -1425,7 +1419,7 @@ void TongaEditor::timerCallback()
     sampleLabel.setText (proc.hasSample() ? proc.getSampleName() : juce::String ("Sin audio"),
                          juce::dontSendNotification);
 
-    const double posSec = proc.isAuditioning() ? proc.getAuditionPos() : proc.getCursor();
+    const double posSec = proc.getPlayhead();
     timeLabel.setText ("TIME  " + fmtTime (posSec) + " / " + fmtTime (proc.getLengthSec()),
                        juce::dontSendNotification);
 
@@ -1457,7 +1451,7 @@ void TongaEditor::timerCallback()
     else if (proc.hasStems() && proc.getStemMessage().startsWith ("Listo,"))
         hint = proc.getStemMessage();
     else if (proc.hasSample() && lm < 0 && proc.getValidMask() == 0)
-        hint = "Click en la onda = cursor. Pad vacio = se asigna ahi";
+        hint = "Doble click en la onda = mover la linea de play. Pad vacio = se asigna ahi";
     if (hint.isEmpty() && proc.hasSample())
     {
         const auto cur = proc.getSlice (curPad);

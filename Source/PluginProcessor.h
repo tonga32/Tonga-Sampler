@@ -76,7 +76,17 @@ public:
 
     // --- Cursor y reproduccion del audio completo ---
     double getCursor() const { return cursorSec.load(); }
-    void setCursor (double s) { cursorSec.store (juce::jlimit (0.0, juce::jmax (0.0, getLengthSec()), s)); }
+    void setCursor (double s)
+    {
+        const double v = juce::jlimit (0.0, juce::jmax (0.0, getLengthSec()), s);
+        cursorSec.store (v);
+        playheadSec.store (v);
+    }
+
+    // Linea de play compartida: la mueve el play general y tambien los pads mientras suenan.
+    // Donde queda al parar es desde donde arranca el proximo play o un pad vacio.
+    double getPlayhead() const { return playheadSec.load(); }
+    void seek (double s);   // doble click: mueve la linea y, si el play general suena, salta ahi
     void toggleAudition();
     bool isAuditioning() const { return auditioning.load(); }
     double getAuditionPos() const { return auditionPosSec.load(); }
@@ -185,7 +195,9 @@ private:
     std::atomic<double> originalBpm { 120.0 };
     std::atomic<double> gridOffset { 0.0 };
     std::atomic<double> appliedBpm { 120.0 };
-    std::atomic<double> cursorSec { 0.0 };
+    std::atomic<double> cursorSec { 0.0 };      // ancla del slicer (y de la separacion de stems)
+    std::atomic<double> playheadSec { 0.0 };    // linea de play compartida
+    std::atomic<double> seekSec { -1.0 };
     std::atomic<int> lastMode { -1 };
     std::atomic<uint32_t> pendingMask { 0 };
     std::atomic<uint32_t> pendingRelease { 0 };

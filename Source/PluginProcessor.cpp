@@ -450,6 +450,8 @@ bool TongaProcessor::loadFile (const juce::File& file, bool detectGrid, bool use
         for (auto& v : voices) v.active = false;
         for (auto& sl2 : slices) sl2 = PadSlice();
         cursorSec.store (0.0);
+        playheadSec.store (0.0);
+        seekSec.store (-1.0);
         sampleGeneration.fetch_add (1);
         stemsReady.store (false);
         stemCancel.store (true);
@@ -692,6 +694,14 @@ void TongaProcessor::releasePad (int pad)
         pendingRelease.fetch_or (1u << pad);
 }
 
+void TongaProcessor::seek (double s)
+{
+    if (! hasSample())
+        return;
+    setCursor (s);
+    seekSec.store (playheadSec.load());
+}
+
 void TongaProcessor::toggleAudition()
 {
     if (! hasSample())
@@ -747,11 +757,11 @@ bool TongaProcessor::startVoice (int pad, int delaySamples)
 
     auto& sl = slices[(size_t) pad];
 
-    // Pad vacio: se asigna desde el cursor hasta el final del audio
+    // Pad vacio: se asigna desde la linea de play hasta el final del audio
     if (! sl.valid)
     {
         const double dur = sampleLengthSec.load();
-        const double c = juce::jlimit (0.0, juce::jmax (0.0, dur - 0.05), cursorSec.load());
+        const double c = juce::jlimit (0.0, juce::jmax (0.0, dur - 0.05), playheadSec.load());
         sl.valid = true;
         sl.start = c;
         sl.end = dur;
@@ -989,6 +999,7 @@ void TongaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     const uint32_t uiTriggers = pendingMask.exchange (0);
     const uint32_t uiReleases = pendingRelease.exchange (0);
     const int auditionNow = auditionCmd.exchange (0);
+    const double seekNow = seekSec.exchange (-1.0);
 
     const bool hold = holdParam->load() > 0.5f;
     const int total = sample.getNumSamples();
@@ -1050,13 +1061,23 @@ void TongaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
 
         if (auditionNow == 1)
         {
-            const double c = juce::jlimit (0.0, juce::jmax (0.0, dur - 0.01), cursorSec.load());
+            // Arranca desde donde quedo la linea; si estaba al final, desde el principio
+            double c = playheadSec.load();
+            if (c >= dur - 0.05)
+                c = 0.0;
+            c = juce::jlimit (0.0, juce::jmax (0.0, dur - 0.01), c);
+            playheadSec.store (c);
             initVoice (av, c * fileSampleRate, (double) total, false, 0);
         }
         else if (auditionNow == 2 && av.active)
         {
-            cursorSec.store (juce::jlimit (0.0, dur, av.anchor / fileSampleRate));
+            playheadSec.store (juce::jlimit (0.0, dur, av.anchor / fileSampleRate));
             releaseVoice (av, 0.01);
+        }
+        else if (seekNow >= 0.0 && av.active && ! av.releasing)
+        {
+            const double c = juce::jlimit (0.0, juce::jmax (0.0, dur - 0.01), seekNow);
+            initVoice (av, c * fileSampleRate, (double) total, false, 0);
         }
     }
 
@@ -1092,11 +1113,20 @@ void TongaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     if (av.active)
         auditionPosSec.store (av.anchor / fileSampleRate);
 
+    const double durNow = sampleLengthSec.load();
     const int lp = lastPlayedPad.load();
-    if (lp >= 0 && lp < numPads && voices[(size_t) lp].active)
+    const bool padPlaying = lp >= 0 && lp < numPads && voices[(size_t) lp].active;
+    if (padPlaying)
         lastPlayPosSec.store (voices[(size_t) lp].anchor / fileSampleRate);
     else
         lastPlayPosSec.store (-1.0);
+
+    // Una sola linea de play: la sigue el play general o, si no suena, el ultimo pad.
+    // Al parar queda donde estaba.
+    if (av.active)
+        playheadSec.store (juce::jlimit (0.0, durNow, av.anchor / fileSampleRate));
+    else if (padPlaying)
+        playheadSec.store (juce::jlimit (0.0, durNow, voices[(size_t) lp].anchor / fileSampleRate));
 }
 
 //==============================================================================
@@ -1262,7 +1292,7 @@ void TongaProcessor::doSeparate()
     kickMix();
 
     // 3) Separar, empezando por donde esta el cursor. Cada tramo que termina ya se puede escuchar.
-    const int startFrame = (int) (cursorSec.load() * sr);
+    const int startFrame = (int) (playheadSec.load() * sr);
     juce::String err;
     const bool ok = StemSeparator::separate (*orig, sr, *data, startFrame, stemProgress, stemCancel,
                                              [this] { kickMix(); }, err);
@@ -1435,6 +1465,7 @@ void TongaProcessor::removeStems()
         keep = slices;
     }
     const double cur = cursorSec.load();
+    const double curPlay = playheadSec.load();
 
     stemsDisabled.store (true);
     if (loadFile (juce::File (path), false, false))
@@ -1444,6 +1475,7 @@ void TongaProcessor::removeStems()
             slices = keep;
         }
         cursorSec.store (cur);
+        playheadSec.store (curPlay);
     }
 }
 
