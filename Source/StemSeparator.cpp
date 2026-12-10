@@ -27,6 +27,20 @@ namespace
         return *lib;
     }
 
+    // DirectML.dll (si esta junto a onnxruntime.dll) se carga antes y por su ruta completa,
+    // asi onnxruntime usa esa copia y no depende de la que tenga el sistema o el DAW.
+    juce::DynamicLibrary& directMlLib()
+    {
+        static auto* lib = new juce::DynamicLibrary();
+        return *lib;
+    }
+
+    // Si existe el archivo %APPDATA%\Tonga Sampler 2\cpu-only.txt se fuerza el procesador (por si la GPU da problemas)
+    bool forceCpuOnly()
+    {
+        return appDataDir().getChildFile ("cpu-only.txt").existsAsFile();
+    }
+
     int16_t toI16 (float v)
     {
         v = juce::jlimit (-1.0f, 1.0f, v);
@@ -137,6 +151,7 @@ namespace
         double t0 = juce::Time::getMillisecondCounterHiRes();
         double loadedAt = 0.0;
         int threads = 0;
+        juce::String backend;
         int frames = 0;
         int chunks = 0;
         int totalChunks = 0;
@@ -144,7 +159,7 @@ namespace
 
         ~SepLog()
         {
-            if (frames <= 0 || threads <= 0)
+            if (frames <= 0 || backend.isEmpty())
                 return;
 
             const double totalSec = (juce::Time::getMillisecondCounterHiRes() - t0) / 1000.0;
@@ -155,8 +170,10 @@ namespace
             juce::String text;
             text << juce::Time::getCurrentTime().toString (true, true) << "\n"
                  << "  CPU: " << juce::SystemStats::getCpuModel() << "\n"
+                 << "  Motor: " << backend << "\n"
                  << "  Nucleos fisicos: " << juce::SystemStats::getNumPhysicalCpus()
-                 << "  logicos: " << juce::SystemStats::getNumCpus() << "  hilos usados: " << threads << "\n"
+                 << "  logicos: " << juce::SystemStats::getNumCpus()
+                 << (threads > 0 ? "  hilos usados: " + juce::String (threads) : juce::String()) << "\n"
                  << "  Audio: " << juce::String (audioSec, 1) << " s   tramos: " << chunks << " de " << totalChunks
                  << (completed ? "  (completo)" : "  (incompleto)") << "\n"
                  << "  Carga del modelo: " << juce::String (loadSec, 1) << " s   separacion: " << juce::String (procSec, 1) << " s\n";
@@ -307,6 +324,13 @@ bool StemSeparator::separate (const juce::AudioBuffer<float>& audio, double audi
         return false;
     }
 
+    {
+        const juce::File dml = findRuntime().getSiblingFile ("DirectML.dll");
+        auto& dlib = directMlLib();
+        if (dml.existsAsFile() && dlib.getNativeHandle() == nullptr)
+            dlib.open (dml.getFullPathName());
+    }
+
     using GetBaseFn = const OrtApiBase* (ORT_API_CALL*) (void);
     auto getBase = (GetBaseFn) lib.getFunction ("OrtGetApiBase");
     if (getBase == nullptr)
@@ -337,24 +361,57 @@ bool StemSeparator::separate (const juce::AudioBuffer<float>& audio, double audi
         return false;
     };
 
-    // --- 2) Sesion con el modelo (usa todos los nucleos fisicos) ---
+    // --- 2) Sesion con el modelo: primero en la placa de video (DirectML); si no se puede, en el procesador ---
     if (! ok (api->CreateEnv (ORT_LOGGING_LEVEL_WARNING, "tonga", &h.env)))
         return false;
-    if (! ok (api->CreateSessionOptions (&h.opts)))
-        return false;
 
-    // Deja libre una parte del procesador (para que el DAW siga fluido) y sin "espera activa"
+    // En el procesador: deja un nucleo libre para que el DAW siga fluido
     const int cores = juce::jmax (1, juce::SystemStats::getNumPhysicalCpus());
-    const int threads = juce::jmax (1, (cores * 3) / 4);
-    sepLog.threads = threads;
-    ok (api->SetIntraOpNumThreads (h.opts, threads));
-    ok (api->SetInterOpNumThreads (h.opts, 1));
-    ok (api->AddSessionConfigEntry (h.opts, "session.intra_op.allow_spinning", "0"));
-    ok (api->SetSessionGraphOptimizationLevel (h.opts, ORT_ENABLE_ALL));
+    const int threads = juce::jmax (1, cores > 2 ? cores - 1 : cores);
+
+    // modo 0 = procesador, 1 = GPU (la mas potente), 2 = GPU (adaptador 0)
+    auto buildSession = [&] (int mode) -> bool
+    {
+        if (h.session != nullptr) { api->ReleaseSession (h.session); h.session = nullptr; }
+        if (h.opts != nullptr)    { api->ReleaseSessionOptions (h.opts); h.opts = nullptr; }
+
+        if (! ok (api->CreateSessionOptions (&h.opts)))
+            return false;
+
+        if (mode == 0)
+        {
+            ok (api->SetIntraOpNumThreads (h.opts, threads));
+            ok (api->SetInterOpNumThreads (h.opts, 1));
+            ok (api->AddSessionConfigEntry (h.opts, "session.intra_op.allow_spinning", "0"));
+        }
+        else
+        {
+            // Requisitos de DirectML: sin "memory pattern" y ejecucion secuencial
+            if (! ok (api->DisableMemPattern (h.opts)) || ! ok (api->SetSessionExecutionMode (h.opts, ORT_SEQUENTIAL)))
+                return false;
+
+            const char* keys[1] = { mode == 1 ? "performance_preference" : "device_id" };
+            const char* vals[1] = { mode == 1 ? "high_performance" : "0" };
+            if (! ok (api->SessionOptionsAppendExecutionProvider (h.opts, "DML", keys, vals, 1)))
+                return false;
+        }
+
+        ok (api->SetSessionGraphOptimizationLevel (h.opts, ORT_ENABLE_ALL));
+        return ok (api->CreateSession (h.env, findModel().getFullPathName().toWideCharPointer(), h.opts, &h.session));
+    };
 
     progress.store (0.01f);
-    if (! ok (api->CreateSession (h.env, findModel().getFullPathName().toWideCharPointer(), h.opts, &h.session)))
+
+    bool usingGpu = false;
+    if (! forceCpuOnly())
+        usingGpu = buildSession (1) || buildSession (2);
+
+    if (! usingGpu && ! buildSession (0))
         return false;
+
+    error.clear();
+    sepLog.backend = usingGpu ? "GPU (DirectML)" : "CPU";
+    sepLog.threads = usingGpu ? 0 : threads;
 
     sepLog.loadedAt = juce::Time::getMillisecondCounterHiRes();
 
@@ -431,7 +488,24 @@ bool StemSeparator::separate (const juce::AudioBuffer<float>& audio, double audi
         std::copy (srcR + pos, srcR + pos + n, inBuf.begin() + kSegment);
 
         OrtValue* output = nullptr;
-        if (! ok (api->Run (h.session, nullptr, inNames, &h.input, 1, outNames, 1, &output)))
+        bool ran = ok (api->Run (h.session, nullptr, inNames, &h.input, 1, outNames, 1, &output));
+
+        if (! ran && usingGpu && chunksDone == 0)
+        {
+            // La GPU no pudo con el modelo (poca memoria de video, driver, etc.): seguir en el procesador
+            error.clear();
+            usingGpu = false;
+            if (! buildSession (0))
+                return false;
+
+            error.clear();
+            sepLog.backend = "CPU (la GPU fallo)";
+            sepLog.threads = threads;
+            output = nullptr;
+            ran = ok (api->Run (h.session, nullptr, inNames, &h.input, 1, outNames, 1, &output));
+        }
+
+        if (! ran)
             return false;
 
         float* res = nullptr;
